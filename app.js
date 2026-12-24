@@ -2443,8 +2443,70 @@ const githubEdition=Boolean(githubProject);
 const backendOrigin=githubEdition?'https://tilpass-ai.chalkyfly128.chatgpt.site':'';
 const appBase=location.origin+(githubEdition?'/'+githubProject+'/':'/');
 const sessionKey=path=>path.startsWith('/api/staff/')?'tilpass_gh_staff':'tilpass_gh_user';
-function apiFetch(path,options){const token=githubEdition?sessionStorage.getItem(sessionKey(path)):null;return fetch(backendOrigin+path,{...options,credentials:githubEdition?'omit':'same-origin',cache:'no-store',headers:{...(options?.body?{'content-type':'application/json'}:{}),...(options?.headers||{}),...(token?{Authorization:'Bearer '+token}:{})}})}
-async function api(path,options){const r=await apiFetch(path,options);const data=await r.json();if(!r.ok){if(githubEdition&&r.status===401)sessionStorage.removeItem(sessionKey(path));throw Error(data.error||r.status)}if(githubEdition&&data.token){sessionStorage.setItem(sessionKey(path),data.token);delete data.token}if(githubEdition&&path.endsWith('/logout'))sessionStorage.removeItem(sessionKey(path));return data}
+// Supabase migration stage 1: fail closed for unmigrated endpoints.
+const sb = window.supabase.createClient('https://haljduernqwntudzguik.supabase.co','sb_publishable_YDRiWxgQuL6ncgEdWoCDTw_EUh2jOjE',{auth:{storageKey:'tilpass-main-sb-v1'}});
+let capHost=null,capId=null,capToken='',capBusy=false;
+function mountCaptcha(){
+ const form=document.querySelector('#localAuth,#staffForm');
+ if(capHost && (!capHost.isConnected || !form?.contains(capHost))){if(capId!==null && window.turnstile)try{turnstile.remove(capId)}catch{} capHost=null;capId=null;capToken='';}
+ if(!form || capHost || !window.turnstile)return;
+ capHost=document.createElement('div');form.insertBefore(capHost,form.querySelector('button[type=submit],button'));
+ const host=capHost;
+ capId=turnstile.render(host,{sitekey:'0x4AAAAAAG_SFkG9hLwxINJx',callback:t=>{if(capHost===host)capToken=t},'expired-callback':()=>{if(capHost===host)capToken=''},'error-callback':()=>{if(capHost===host)capToken=''}});
+}
+new MutationObserver(mountCaptcha).observe(document.getElementById('app'),{childList:true,subtree:true});
+window.addEventListener('load',mountCaptcha);setInterval(mountCaptcha,1000);
+const unwrap=r=>{if(r.error)throw r.error;return r.data};
+async function sbUser(){const {data,error}=await sb.auth.getUser();if(error||!data.user)return null;return data.user;}
+async function sbRole(u){return unwrap(await sb.from('user_roles').select('role').eq('user_id',u.id).single()).role;}
+async function sbProfile(u){const p=unwrap(await sb.from('profiles').select('full_name,country_code,language').eq('id',u.id).single());return {id:u.id,email:u.email,name:p.full_name,country:p.country_code,language:p.language};}
+async function apiFetch(){throw Error('Endpoint not migrated in this test build');}
+async function api(path,options){
+ const url=new URL(path,location.origin), route=url.pathname, method=options?.method||'GET', b=options?.body?JSON.parse(options.body):{};
+ if(route==='/api/health')return {status:'test'};
+ if(['/api/auth/register','/api/auth/login','/api/staff/login'].includes(route)){
+  if(!capToken||capBusy)throw Error('Complete CAPTCHA first');capBusy=true;
+  try{const opts={captchaToken:capToken};let result;
+   if(route.endsWith('/register')){opts.data={full_name:b.name,country_code:b.country,language:b.language};opts.emailRedirectTo=location.origin+'/auth-test.html';result=unwrap(await sb.auth.signUp({email:b.email,password:b.password,options:opts}));if(!result.session) return {pendingConfirmation:true};}
+   else result=unwrap(await sb.auth.signInWithPassword({email:b.email||b.username,password:b.password,options:opts}));
+   if(route==='/api/staff/login'&&!['staff','admin'].includes(await sbRole(result.user))){await sb.auth.signOut({scope:'local'});throw Error('Staff sign-in required');}return {authenticated:true};
+  }finally{capBusy=false;capToken='';if(capId!==null&&window.turnstile)try{turnstile.reset(capId)}catch{}}
+ }
+ if(route==='/api/auth/logout'||route==='/api/staff/logout'){unwrap(await sb.auth.signOut({scope:'local'}));return {};}
+ const u=await sbUser();
+ if(route==='/api/me'){
+  if(!u)return {authenticated:false,profile:null};
+  if(method==='POST')unwrap(await sb.from('profiles').update({full_name:b.name,country_code:b.country,language:b.language}).eq('id',u.id));
+  return {authenticated:true,email:u.email||'',emailVerified:Boolean(u.email_confirmed_at),profile:await sbProfile(u)};
+ }
+ if(route==='/api/staff/me')return {authenticated:!!u&&['staff','admin'].includes(await sbRole(u))};
+ if(!u)throw Error('Authentication required');
+ if(route.startsWith('/api/chat/')){
+  const action=route.split('/').pop(), token=b.room||url.searchParams.get('room');
+  const key=x=>'tilpass-room:'+u.id+':'+x;
+  if(action==='create'){
+   const r=unwrap(await sb.rpc('create_chat_room'));
+   sessionStorage.setItem(key(r.token),r.room_id);return {room:r.token};
+  }
+  if(!roomValid(token))throw Error('Invalid invitation');
+  let id=sessionStorage.getItem(key(token));
+  if(action==='join'&&!id){id=unwrap(await sb.rpc('join_chat_room',{p_token:token}));sessionStorage.setItem(key(token),id);}
+  if(!id)throw Error('Join the room first');
+  const membership=unwrap(await sb.from('chat_members').select('room_id').eq('room_id',id).eq('user_id',u.id).maybeSingle());
+  if(!membership)throw Error('Room access denied');
+  if(action==='join'||action==='language')return {};
+  if(action==='send'){
+   const content=String(b.text||'').trim();if(!content||content.length>500)throw Error('Invalid message');
+   unwrap(await sb.from('messages').insert({room_id:id,sender_id:u.id,content}));return {};
+  }
+  if(action==='read'){
+   const rows=unwrap(await sb.from('messages').select('id,sender_id,content,created_at').eq('room_id',id).order('created_at',{ascending:false}).order('id',{ascending:false}).limit(100));
+   return {language:chatLanguage,owner:false,messages:rows.reverse().map(m=>({id:m.id,mine:m.sender_id===u.id,name:m.sender_id===u.id?t('Вы','Siz','You'):t('Участник','Ishtirokchi','Participant'),body:m.content,language:chatLanguage}))};
+  }
+  throw Error('Chat operation not available');
+ }
+ throw Error('Endpoint not migrated in this test build');
+}
 function remoteAudio(path){return githubEdition?'<button class="chip" data-gh-audio="'+esc(path)+'">'+t('Загрузить аудио','Audioni yuklash','Load audio')+'</button>':'<audio controls preload="none" src="'+esc(path)+'"></audio>'}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-gh-audio]');if(!b)return;b.disabled=true;try{const r=await apiFetch(b.dataset.ghAudio);if(!r.ok)throw Error('Audio unavailable');const blob=URL.createObjectURL(await r.blob()),audio=document.createElement('audio');audio.controls=true;audio.src=blob;audio.addEventListener('ended',()=>URL.revokeObjectURL(blob),{once:true});b.replaceWith(audio);audio.play().catch(()=>{})}catch{b.disabled=false;show(t('Аудио недоступно','Audio mavjud emas','Audio unavailable'))}});
 function splitText(text){
@@ -2614,7 +2676,7 @@ function authPage(){
 }
 function profilePage(onboard=false){
  const p=account.profile;
- return '<main class="wrap"><div class="page-head"><span class="badge blue">'+(onboard?t('Первый вход','Birinchi kirish','First sign-in'):t('Мой аккаунт','Mening akkauntim','My account'))+'</span><h1 style="margin-top:8px">'+(onboard?t('Создайте свой профиль','Profilingizni yarating','Create your profile'):t('Ваш профиль','Profilingiz','Your profile'))+'</h1><p>'+t('Ваш профиль и обращения привязаны к аккаунту, а не к устройству.','Profil va murojaatlaringiz qurilmaga emas, akkauntingizga bog‘lanadi.','Your profile and requests are linked to your account, not to your device.')+'</p></div><div class="layout"><section class="card"><h2>'+t('Персональные настройки','Shaxsiy sozlamalar','Personal preferences')+'</h2><form id="profileForm"><div class="field"><label for="profileEmail">Email</label><input id="profileEmail" type="email" readonly value="'+esc(account.email||'')+'"></div><div class="field"><label for="profileName">'+t('Ф.И.О.','F.I.Sh.','Full name')+'</label><input id="profileName" maxlength="60" minlength="2" required placeholder="'+t('Например: Aziz','Masalan: Aziz','For example: Aziz')+'" value="'+esc(p?.name||'')+'"></div><div class="field"><label for="profileLang">'+t('Предпочтительный язык','Afzal til','Preferred language')+'</label>'+langSelect('profileLang',p?.language||lang)+'</div><div class="field"><label for="profileCountry">'+t('Страна','Davlat','Country')+'</label><select id="profileCountry" class="formselect" required>'+countryOptions(p?.country)+'</select></div><button class="btn full" type="submit">'+(onboard?t('Создать аккаунт','Akkaunt yaratish','Create account'):t('Сохранить профиль','Profilni saqlash','Save profile'))+'</button></form></section><aside class="card"><div class="profile-avatar">'+esc((p?.name||'T').slice(0,1).toUpperCase())+'</div><h2>'+esc(p?.name||t('Новый пользователь','Yangi foydalanuvchi','New user'))+'</h2><p class="subtle">'+t('Личный аккаунт TILPASS. Email пока не подтверждён.','TILPASS shaxsiy akkaunti. Email hali tasdiqlanmagan.','Your TILPASS account. Email is not yet verified.')+'</p><div class="notice safe">'+t('Демо-обращения хранятся до 7 дней и не являются официальными обращениями.','Demo murojaatlar 7 kungacha saqlanadi va rasmiy murojaat emas.','Demo requests are available for up to 7 days and are not official submissions.')+'</div><button class="btn outline full" id="localSignOut" type="button">'+t('Выйти из аккаунта','Akkauntdan chiqish','Sign out')+'</button></aside></div></main>'
+ return '<main class="wrap"><div class="page-head"><span class="badge blue">'+(onboard?t('Первый вход','Birinchi kirish','First sign-in'):t('Мой аккаунт','Mening akkauntim','My account'))+'</span><h1 style="margin-top:8px">'+(onboard?t('Создайте свой профиль','Profilingizni yarating','Create your profile'):t('Ваш профиль','Profilingiz','Your profile'))+'</h1><p>'+t('Ваш профиль и обращения привязаны к аккаунту, а не к устройству.','Profil va murojaatlaringiz qurilmaga emas, akkauntingizga bog‘lanadi.','Your profile and requests are linked to your account, not to your device.')+'</p></div><div class="layout"><section class="card"><h2>'+t('Персональные настройки','Shaxsiy sozlamalar','Personal preferences')+'</h2><form id="profileForm"><div class="field"><label for="profileEmail">Email</label><input id="profileEmail" type="email" readonly value="'+esc(account.email||'')+'"></div><div class="field"><label for="profileName">'+t('Ф.И.О.','F.I.Sh.','Full name')+'</label><input id="profileName" maxlength="60" minlength="2" required placeholder="'+t('Например: Aziz','Masalan: Aziz','For example: Aziz')+'" value="'+esc(p?.name||'')+'"></div><div class="field"><label for="profileLang">'+t('Предпочтительный язык','Afzal til','Preferred language')+'</label>'+langSelect('profileLang',p?.language||lang)+'</div><div class="field"><label for="profileCountry">'+t('Страна','Davlat','Country')+'</label><select id="profileCountry" class="formselect" required>'+countryOptions(p?.country)+'</select></div><button class="btn full" type="submit">'+(onboard?t('Создать аккаунт','Akkaunt yaratish','Create account'):t('Сохранить профиль','Profilni saqlash','Save profile'))+'</button></form></section><aside class="card"><div class="profile-avatar">'+esc((p?.name||'T').slice(0,1).toUpperCase())+'</div><h2>'+esc(p?.name||t('Новый пользователь','Yangi foydalanuvchi','New user'))+'</h2><p class="subtle">'+(account.emailVerified?t('Личный аккаунт TILPASS. Email подтверждён.','TILPASS shaxsiy akkaunti. Email tasdiqlangan.','Your TILPASS account. Email verified.') : t('Личный аккаунт TILPASS. Email пока не подтверждён.','TILPASS shaxsiy akkaunti. Email hali tasdiqlanmagan.','Your TILPASS account. Email is not yet verified.'))+'</p><div class="notice safe">'+t('Демо-обращения хранятся до 7 дней и не являются официальными обращениями.','Demo murojaatlar 7 kungacha saqlanadi va rasmiy murojaat emas.','Demo requests are available for up to 7 days and are not official submissions.')+'</div><button class="btn outline full" id="localSignOut" type="button">'+t('Выйти из аккаунта','Akkauntdan chiqish','Sign out')+'</button></aside></div></main>'
 }
 function langSelect(id,value){return '<select class="formselect" id="'+id+'">'+Object.entries(langs).map(([k,n])=>'<option value="'+k+'" '+(k===value?'selected':'')+'>'+n+'</option>').join('')+'</select>'}
 const moduleList=()=>[
@@ -2664,7 +2726,7 @@ async function bootAccount(){
  try{const state=await api('/api/me');account={...state,loading:false,offline:false};if(state.profile){chatLanguage=state.profile.language||lang;lang=state.profile.language||lang;localStorage.setItem('tilpass_lang',lang);draft.source=lang;visitorCode=validRoom(room)?room:(state.lastCitizenRoom||makeRoom());deskCode=state.lastDesk||'';if(url.searchParams.get('sos')==='1'&&view==='place'){draft.priority='urgent';draft.original='[DEMO SOS] '+sosOptions()[0][lang]};historyItems=[];citizenItems=[];if(url.searchParams.get('ticket'))citizenId=url.searchParams.get('ticket');}else{historyItems=[];citizenItems=[];deskCode=''}}
  catch(e){account={loading:false,authenticated:false,profile:null,offline:!navigator.onLine,error:true};historyItems=[];citizenItems=[]}
  render();
- if(!githubEdition&&'serviceWorker'in navigator&&navigator.onLine)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+ 
 }
 function choosePage(){
  if(view==='desk')return home();
@@ -5782,7 +5844,7 @@ function retryGalleryPhoto(img){
 const chatLanguages={uz:'O‘zbekcha',ru:'Русский',en:'English',zh:'中文',ar:'العربية',tr:'Türkçe',fr:'Français',de:'Deutsch',es:'Español',ja:'日本語',ko:'한국어',hi:'हिन्दी',kk:'Қазақша',tg:'Тоҷикӣ',ky:'Кыргызча',fa:'فارسی',it:'Italiano',pt:'Português',id:'Indonesia',uk:'Українська'};
 let chatRoom=new URL(location.href).searchParams.get('chat')||'',chatLanguage=lang,chatPoll=null,chatData=null,chatBusy=false,chatError='',chatTranslated=new Map(),chatPending=new Set(),chatRetry=new Map(),chatSession=0;
 const chatHref=()=>appBase+'?view=qr&chat='+encodeURIComponent(chatRoom);
-const roomValid=r=>/^[a-f0-9]{32}$/.test(r);
+const roomValid=r=>/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(r);
 const chatPost=(path,body)=>api('/api/chat/'+path,{method:'POST',body:JSON.stringify(body)});
 const flag=c=>String.fromCodePoint(...[...c].map(x=>127397+x.charCodeAt(0)));
 function countryOptions(value){
@@ -5797,7 +5859,7 @@ function chatStop(){clearInterval(chatPoll);chatPoll=null}
 function chatPage(){
  if(!isRegistered())return authPage();
  const valid=roomValid(chatRoom)
- return '<main class="wrap"><div class="page-head"><h1>'+t('Общение','Muloqot','Communication')+'</h1><p>'+t('Приватная комната для 2–3 участников','2–3 ishtirokchi uchun taklif havolali xona','Invitation-only room for 2–3 participants')+'</p></div><section class="card"><div class="notice">'+t('Сообщения отправляются внешнему сервису перевода. Не вводите секретные или персональные сведения. Комната доступна 24 часа. Каждый участник выбирает свой язык.','Xabarlar tashqi tarjima xizmatiga yuboriladi. Maxfiy yoki shaxsiy ma’lumot yozmang. Xona 24 soat davomida ochiq. Har bir ishtirokchi o‘z tilini tanlasin.','Messages are sent to a translation provider. Do not enter confidential or personal information. Rooms expire after 24 hours. Each participant should select their own language.')+'</div><div class="field"><label for="chatLanguage">'+t('Ваш язык','Sizning tilingiz','Your language')+'</label><select class="formselect" id="chatLanguage">'+Object.entries(chatLanguages).map(([k,n])=>'<option value="'+k+'" '+(k===chatLanguage?'selected':'')+'>'+esc(n)+'</option>').join('')+'</select></div>'+(valid?'<div id="chatInvite"></div><div id="chatMembers" class="tiny"></div><div id="chatLog" class="live-chat-log" aria-live="polite"></div><form id="chatSend"><div class="field"><label for="chatText">'+t('Сообщение','Xabar','Message')+'</label><textarea id="chatText" maxlength="500" rows="3" required></textarea></div><label class="chat-consent"><input id="chatConsent" type="checkbox" required> '+t('Согласен на машинный перевод','Avtomatik tarjimaga roziman','I consent to machine translation')+'</label><button class="btn full" id="chatSendButton" type="submit">'+t('Отправить','Yuborish','Send')+'</button></form><div class="actions"><button id="chatLeave" class="chip">'+t('Выйти из комнаты','Xonadan chiqish','Leave room')+'</button><button id="chatClose" class="chip" hidden>'+t('Закрыть для всех','Xonani yopish','Close for everyone')+'</button></div>':'<button class="btn full" id="chatCreate">'+t('Создать комнату и QR','Muloqot xonasi va QR yaratish','Create room and QR')+'</button>')+'<p id="chatStatus" role="status" class="tiny">'+esc(chatError)+'</p></section></main>'
+ return '<main class="wrap"><div class="page-head"><h1>'+t('Общение','Muloqot','Communication')+'</h1><p>'+t('Приватная комната для 2–3 участников','2–3 ishtirokchi uchun taklif havolali xona','Invitation-only room for 2–3 participants')+'</p></div><section class="card"><div class="notice">'+t('Приглашение действует 10 минут. Сообщения пока без перевода. Не вводите чувствительные данные.','Taklif 10 daqiqa amal qiladi. Xabarlar hozircha tarjimasiz. Maxfiy ma’lumot yozmang.','Invitation valid for 10 minutes. Messages are not translated yet. Do not enter sensitive data.')+'</div><div class="field"><label for="chatLanguage">'+t('Ваш язык','Sizning tilingiz','Your language')+'</label><select class="formselect" id="chatLanguage">'+Object.entries(chatLanguages).map(([k,n])=>'<option value="'+k+'" '+(k===chatLanguage?'selected':'')+'>'+esc(n)+'</option>').join('')+'</select></div>'+(valid?'<div id="chatInvite"></div><div id="chatMembers" class="tiny"></div><div id="chatLog" class="live-chat-log" aria-live="polite"></div><form id="chatSend"><div class="field"><label for="chatText">'+t('Сообщение','Xabar','Message')+'</label><textarea id="chatText" maxlength="500" rows="3" required></textarea></div><button class="btn full" id="chatSendButton" type="submit">'+t('Отправить','Yuborish','Send')+'</button></form><div class="actions"><button id="chatLeave" class="chip">'+t('Вернуться','Orqaga','Back')+'</button><button id="chatClose" class="chip" hidden>'+t('Закрыть для всех','Xonani yopish','Close for everyone')+'</button></div>':'<button class="btn full" id="chatCreate">'+t('Создать комнату и QR','Muloqot xonasi va QR yaratish','Create room and QR')+'</button>')+'<p id="chatStatus" role="status" class="tiny">'+esc(chatError)+'</p></section></main>'
 }
 async function chatStart(){
  chatStop();if(view!=='qr'||!isRegistered()||!roomValid(chatRoom))return;
@@ -5814,7 +5876,7 @@ async function chatRead(){
  try{
  const d=await api('/api/chat/read?room='+id);if(chatRoom!==id||seq!==chatSession||view!=='qr')return;
  chatData=d;chatLanguage=d.language;const selector=$('#chatLanguage');if(selector&&document.activeElement!==selector)selector.value=d.language;
- $('#chatMembers').textContent=d.members.length+'/3 · '+d.members.map(m=>m.name+' ('+(chatLanguages[m.language]||m.language)+')').join(' · ');
+ $('#chatMembers').textContent=t('Приватная комната · до 3 участников','Maxfiy xona · 3 ishtirokchigacha','Private room · up to 3 participants');
  $('#chatClose').hidden=!d.owner;
  $('#chatSend').hidden=false;
  const log=$('#chatLog'),near=log.scrollHeight-log.scrollTop-log.clientHeight<60;
@@ -5832,24 +5894,7 @@ async function chatRead(){
 }
 // Server translation is shared for participants with the same target language.
  // If the service fails, try supported on-device translation and the existing online provider.
-async function chatTranslateMessage(room,m,target,seq){
- const k=m.id+':'+target,active=()=>room===chatRoom&&seq===chatSession;
- let result;
- try{result=await chatPost('translate',{room,id:m.id});if(result.mode==='pending')return;}catch{}
- if(!result?.text && active()){
-  if('Translator' in window){try{
-   const available=await Translator.availability({sourceLanguage:m.language,targetLanguage:target});
-   if(available==='available'){
-    const translator=await Translator.create({sourceLanguage:m.language,targetLanguage:target});
-    try{result={text:await translator.translate(m.body)}}finally{translator.destroy?.()}
-   }
-  }catch{}}
-  if(!result?.text){try{result=await directTranslate(m.body,m.language,target)}catch{}}
- }
- if(!active())return;
- if(result?.text){chatTranslated.set(k,result.text);chatRetry.delete(k)}
- else chatRetry.set(k,Date.now()+30000);
-}
+async function chatTranslateMessage(){ /* External translation disabled for private chat. */ }
 document.addEventListener('click',async e=>{
  const id=e.target.closest('button')?.id;
  if(!['chatCreate','chatCopy','chatLeave','chatClose'].includes(id))return;
@@ -5862,7 +5907,7 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('submit',async e=>{
  if(e.target.id!=='chatSend')return;e.preventDefault();const text=$('#chatText').value.trim();if(!text)return;
- const b=$('#chatSendButton');b.disabled=true;try{await chatPost('send',{room:chatRoom,text,consent:$('#chatConsent').checked});$('#chatText').value='';await chatRead()}catch(err){$('#chatStatus').textContent=err.message}finally{b.disabled=false}
+ const b=$('#chatSendButton');b.disabled=true;try{await chatPost('send',{room:chatRoom,text,consent:false});$('#chatText').value='';await chatRead()}catch(err){$('#chatStatus').textContent=err.message}finally{b.disabled=false}
 });
 document.addEventListener('change',async e=>{
  if(e.target.id!=='chatLanguage')return;chatLanguage=e.target.value;
@@ -5896,7 +5941,7 @@ document.addEventListener('submit',async e=>{
  try{
   const action=authMode==='register'?'register':'login';
   const data={email:f.get('email'),password:f.get('password'),name:f.get('name'),country:f.get('country'),language:lang};
-  await api('/api/auth/'+action,{method:'POST',body:JSON.stringify(data)});
+  const authResult=await api('/api/auth/'+action,{method:'POST',body:JSON.stringify(data)}); if(authResult.pendingConfirmation){form.reset();err.textContent=t('Подтвердите email по ссылке в письме, затем войдите.','Emailni tasdiqlang, keyin kiring.','Confirm your email, then sign in.');return;}
   await bootAccount();
   if(!account.authenticated){const n=$('#authError');if(n)n.textContent=t('Разрешите cookies для входа','Kirish uchun cookie fayllariga ruxsat bering','Allow cookies to sign in');}
  }catch(error){if(err.isConnected)err.textContent=authError(error.message)}finally{b.disabled=false}
@@ -5920,7 +5965,7 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('submit',async e=>{
  if(e.target.id==='staffForm'){e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;try{await api('/api/staff/login',{method:'POST',body:JSON.stringify({username:$('#staffUser').value,password:$('#staffPass').value})});staffAuthenticated=true;staffRender();await staffRefresh()}catch(e){if($('#staffError'))$('#staffError').textContent=e.message==='Staff login not configured'?'Xodim paroli hali sozlanmagan.':'Login yoki parol noto‘g‘ri yoki urinishlar cheklangan.'}finally{btn.disabled=false}}
- if(e.target.id==='staffReplyForm'){e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;try{const item=staffItems.find(m=>m.id===staffActive),reply=$('#staffReply').value;let translated='';if(item&&item.language!=='uz'){try{translated=(await directTranslate(reply,'uz',item.language)).text}catch{}}const x=await api('/api/staff/reply',{method:'POST',body:JSON.stringify({id:staffActive,reply,translated,status:'answered'})});$('#staffReplyStatus').textContent=x.mode==='unavailable'?'Asl javob yuborildi. Tarjima vaqtincha mavjud emas.':'Javob yuborildi.';await staffRefresh()}catch{$('#staffReplyStatus').textContent='Javob yuborilmadi.'}finally{btn.disabled=false}}
+ if(e.target.id==='staffReplyForm'){e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;try{const item=staffItems.find(m=>m.id===staffActive),reply=$('#staffReply').value;let translated='';const x=await api('/api/staff/reply',{method:'POST',body:JSON.stringify({id:staffActive,reply,translated,status:'answered'})});$('#staffReplyStatus').textContent=x.mode==='unavailable'?'Asl javob yuborildi. Tarjima vaqtincha mavjud emas.':'Javob yuborildi.';await staffRefresh()}catch{$('#staffReplyStatus').textContent='Javob yuborilmadi.'}finally{btn.disabled=false}}
 });
 
 const PRACTICE=[
