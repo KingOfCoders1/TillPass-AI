@@ -1,0 +1,255 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TilPass AI — Auth Test</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  font-family: Arial, sans-serif;
+  background: #0b1220;
+  color: #fff;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 20px;
+}
+.panel {
+  width: 100%;
+  max-width: 440px;
+  padding: 28px;
+  background: #162236;
+  border: 1px solid #334155;
+  border-radius: 20px;
+}
+h1 { color: #38bdf8; }
+input, select, button {
+  width: 100%;
+  padding: 13px;
+  margin: 6px 0;
+  border-radius: 10px;
+  border: 1px solid #475569;
+}
+input, select {
+  background: #0f172a;
+  color: white;
+}
+button {
+  background: #0284c7;
+  color: white;
+  cursor: pointer;
+  font-weight: bold;
+}
+button:disabled { opacity: .5; }
+#result {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #86efac;
+}
+</style>
+</head>
+<body>
+<main class="panel">
+<h1>TilPass AI</h1>
+<p>Supabase Authentication Test</p>
+
+<input id="name" placeholder="Ф.И.О." maxlength="150">
+<select id="country">
+  <option value="UZ">Uzbekistan</option>
+</select>
+<select id="language">
+  <option value="uz">O‘zbekcha</option>
+  <option value="ru">Русский</option>
+  <option value="en">English</option>
+</select>
+<input id="email" type="email" placeholder="Email"
+ autocomplete="email">
+<input id="password" type="password" placeholder="Пароль"
+ minlength="8">
+
+<div id="captcha"></div>
+
+<button id="register" disabled>Регистрация</button>
+<button id="login" disabled>Войти</button>
+<button id="logout" disabled>Выйти</button>
+
+<pre id="result" role="status"></pre>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
+
+<script>
+const db = window.supabase.createClient(
+  "https://haljduernqwntudzguik.supabase.co",
+  "sb_publishable_YDRiWxgQuL6ncgEdWoCDTw_EUh2jOjE",
+  { auth: { storageKey: "tilpass-auth-test" } }
+);
+
+const el = id => document.getElementById(id);
+let captchaToken = "";
+let widgetId;
+let busy = false;
+
+function show(message) {
+  el("result").textContent = message;
+}
+
+function buttons() {
+  el("register").disabled = busy || !captchaToken;
+  el("login").disabled = busy || !captchaToken;
+}
+
+window.initCaptcha = function () {
+  widgetId = turnstile.render("#captcha", {
+    sitekey: "0x4AAAAAAG_SFkG9hLwxINJx",
+    callback: token => {
+      captchaToken = token;
+      buttons();
+    },
+    "expired-callback": () => {
+      captchaToken = "";
+      buttons();
+    },
+    "error-callback": () => {
+      captchaToken = "";
+      buttons();
+      show("Ошибка CAPTCHA. Проверьте домен.");
+    }
+  });
+};
+
+async function loadCountries() {
+  const { data, error } = await db
+    .from("countries")
+    .select("code")
+    .order("code");
+
+  if (error || !data?.length) return;
+
+  const names = new Intl.DisplayNames(
+    ["ru"], { type: "region" }
+  );
+
+  el("country").replaceChildren();
+
+  for (const row of data) {
+    const option = document.createElement("option");
+    option.value = row.code;
+    option.textContent = names.of(row.code);
+    el("country").append(option);
+  }
+
+  el("country").value = "UZ";
+}
+
+async function checkRole() {
+  const { data, error } = await db.auth.getUser();
+
+  if (error || !data.user) {
+    el("logout").disabled = true;
+    return;
+  }
+
+  el("logout").disabled = false;
+
+  const result = await db.from("user_roles")
+    .select("role")
+    .eq("user_id", data.user.id)
+    .single();
+
+  if (result.error) throw result.error;
+
+  show("Авторизация успешна.\nРоль: " +
+    result.data.role);
+}
+
+async function authenticate(register) {
+  if (busy || !captchaToken) return;
+
+  const email = el("email").value.trim();
+  const password = el("password").value;
+  const fullName = el("name").value.trim();
+
+  if (!el("email").checkValidity() ||
+      !email || password.length < 8) {
+    show("Введите email и пароль от 8 символов.");
+    return;
+  }
+
+  if (register && !fullName) {
+    show("Введите Ф.И.О.");
+    return;
+  }
+
+  busy = true;
+  buttons();
+
+  try {
+    const options = { captchaToken };
+
+    if (register) {
+      options.data = {
+        full_name: fullName,
+        country_code: el("country").value,
+        language: el("language").value
+      };
+      options.emailRedirectTo =
+        location.origin + location.pathname;
+    }
+
+    const result = register
+      ? await db.auth.signUp({
+          email, password, options
+        })
+      : await db.auth.signInWithPassword({
+          email, password, options
+        });
+
+    if (result.error) throw result.error;
+
+    if (result.data.session) {
+      await checkRole();
+    } else {
+      show("Проверьте электронную почту.");
+    }
+  } catch (error) {
+    show("Ошибка: " + error.message);
+  } finally {
+    busy = false;
+    captchaToken = "";
+    el("password").value = "";
+    buttons();
+    turnstile.reset(widgetId);
+  }
+}
+
+el("register").onclick = () => authenticate(true);
+el("login").onclick = () => authenticate(false);
+
+el("logout").onclick = async () => {
+  const { error } = await db.auth.signOut({
+    scope: "local"
+  });
+
+  if (error) {
+    show(error.message);
+    return;
+  }
+
+  el("logout").disabled = true;
+  show("Вы вышли из аккаунта.");
+};
+
+loadCountries().catch(error => show(error.message));
+checkRole().catch(error => show(error.message));
+</script>
+
+<script
+ src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=initCaptcha&render=explicit"
+ async defer>
+</script>
+</body>
+</html>
