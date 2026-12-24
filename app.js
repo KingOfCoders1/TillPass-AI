@@ -2438,7 +2438,7 @@ function render(){
  if(view==='inbox'){loadCitizen();refreshTimer=setInterval(loadCitizen,3500)}else if(view!=='desk'){loadCitizen(true);refreshTimer=setInterval(()=>loadCitizen(true),8000)}
  if(view==='analytics'&&validRoom(deskCode)&&!analyticsResult)loadAnalytics();
 }
-const githubProject=location.origin==='https://kingofcoders1.github.io' ? location.pathname.match(/^\/(TilPassAII|TilPassAI)(?:\/|$)/)?.[1] : null;
+const githubProject=location.origin==='https://kingofcoders1.github.io' ? location.pathname.match(/^\/(TillPass-AI|TilPassAII|TilPassAI)(?:\/|$)/)?.[1] : null;
 const githubEdition=Boolean(githubProject);
 const backendOrigin=githubEdition?'https://tilpass-ai.chalkyfly128.chatgpt.site':'';
 const appBase=location.origin+(githubEdition?'/'+githubProject+'/':'/');
