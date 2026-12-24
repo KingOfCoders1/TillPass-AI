@@ -1,2 +1,0 @@
-# TillPass-AI
-Demo 
